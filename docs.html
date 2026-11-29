@@ -26,7 +26,7 @@
 
 <div class="docs-frame">
   <h1>ARCHAI Governance API</h1>
-  <p>Three endpoints, one governed request path. Every call to <code>/api/govern/request</code> passes through IDENTARCH, INTENTUM, AGENTUM, MNEMARCH, and ACCOUNTUM before an AI provider is ever reached — and every step is logged to an immutable, hash-chained ledger.</p>
+  <p>Five endpoints, one governed request path. Every call to <code>/api/govern/request</code> passes through IDENTARCH, INTENTUM, AGENTUM, MNEMARCH, and ACCOUNTUM before an AI provider is ever reached — and every step is logged to an immutable, hash-chained ledger.</p>
 
   <h2>Endpoints</h2>
   <div class="docs-grid">
@@ -42,6 +42,14 @@
       <a href="#audit">GET /api/govern/audit</a>
       <p>Read the last 50 entries of the accountability ledger, with chain-integrity status.</p>
     </div>
+    <div class="docs-card">
+      <a href="#verify">GET /api/govern/verify</a>
+      <p>Recompute every hash and link in the ledger. Requires an auditor or admin key.</p>
+    </div>
+    <div class="docs-card">
+      <a href="#export">GET /api/govern/export</a>
+      <p>Download full ledger entries as JSON or CSV with a verification report. Requires an auditor or admin key.</p>
+    </div>
   </div>
 
   <h2 id="status">GET /api/govern/status</h2>
@@ -49,7 +57,7 @@
   <pre><code>curl https://archai.systems/api/govern/status</code></pre>
   <pre><code>{
   "status": "OPERATIONAL",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "chain": [
     { "mechanism": "IDENTARCH", "status": "ACTIVE", "version": "1.0.0" },
     { "mechanism": "INTENTUM",  "status": "ACTIVE", "version": "1.0.0" },
@@ -57,11 +65,12 @@
     { "mechanism": "MNEMARCH",  "status": "ACTIVE", "version": "1.0.0" },
     { "mechanism": "ACCOUNTUM", "status": "ACTIVE", "version": "1.0.0" }
   ],
-  "ledger": { "entries": 13, "chainHash": "...", "integrity": "CHAIN_INTACT" },
+  "ledger": { "entries": 13, "chainHash": "...", "integrity": "CHAIN_INTACT", "integrityScope": "RECENT_5", "fullVerification": "/api/govern/verify" },
   "router": "LIVE",
   "storage": "KV_PERSISTENT",
   "ai": "CONNECTED",
-  "aiModel": "@cf/meta/llama-3.3-70b-instruct"
+  "aiModel": "@cf/meta/llama-3.3-70b-instruct",
+  "access": { "keys": "CONFIGURED", "enforced": ["export", "verify"], "open": ["request", "audit"] }
 }</code></pre>
 
   <h2 id="request">POST /api/govern/request</h2>
@@ -115,24 +124,60 @@
     "MNEMARCH":  { "status": "PASSED", "memoryId": "..." },
     "ACCOUNTUM": { "status": "PASSED", "sequence": 14, "totalEntries": 14 }
   },
+  "trace": [
+    { "sequence": 1, "name": "Identity Claim Verification", "handler": "verifyClaim", "status": "COMPLETE", "durationMs": 0 }
+  ],
+  "receipt": {
+    "ledgerSequence": 14,
+    "entryHash": "...",
+    "previousChainHash": "...",
+    "promptSha256": "...",
+    "responseSha256": "...",
+    "provider": { "type": "external", "host": "api.openai.com", "model": "gpt-4o" }
+  },
   "ai": { "model": "gpt-4o", "response": "...", "governed": true },
   "message": "Request fully governed and AI response returned."
 }</code></pre>
+  <p>The <code>trace</code> and <code>receipt</code> are also written to the ledger entry for this request. Prompts and responses are never stored — only their SHA-256 hashes — so a receipt can be matched to an export later without ARCHAI holding the content. If the provider call fails, the entry is recorded as <code>PARTIAL</code>, not <code>SUCCESS</code>.</p>
   <p>If any mechanism in the chain fails, the request halts there — no downstream mechanism runs, and the AI provider is never called. The response includes which mechanism failed and why.</p>
 
   <h2 id="audit">GET /api/govern/audit</h2>
-  <p>No auth, no body. Returns the most recent ledger entries and chain-integrity status.</p>
+  <p>No auth by default, no body. Returns the most recent ledger entries and chain-integrity status.</p>
   <pre><code>curl https://archai.systems/api/govern/audit</code></pre>
   <pre><code>{
   "entries": 14,
   "total": 14,
   "chainHash": "...",
   "integrity": "CHAIN_INTACT",
+  "integrityScope": "RECENT_14",
+  "fullVerification": "/api/govern/verify",
   "ledger": [
     { "sequence": 14, "nodeId": "agent-01", "action": "answer-support-query", "outcome": "SUCCESS", "recordedAt": "...", "entryHash": "..." }
   ]
 }</code></pre>
-  <p>Each entry's hash is computed from the previous entry's chain hash, so any tampering with an earlier entry invalidates every entry after it — that's what <code>integrity: "CHAIN_INTACT"</code> is verifying.</p>
+  <p>Each entry's hash is computed from the previous entry's chain hash, so any tampering with an earlier entry invalidates every entry after it — that's what <code>integrity: "CHAIN_INTACT"</code> is verifying. Here, and in <code>/status</code>, the check covers the entries returned (see <code>integrityScope</code>); <code>/verify</code> checks the whole ledger.</p>
+
+  <h2 id="verify">GET /api/govern/verify</h2>
+  <p>Requires <code>Authorization: Bearer &lt;key&gt;</code> with an auditor or admin role. Recomputes each entry hash and checks sequence and previous-hash links, 40 entries per call. Follow <code>next</code> until <code>complete</code> is true.</p>
+  <pre><code>curl -H "Authorization: Bearer $ARCHAI_KEY" \
+  "https://archai.systems/api/govern/verify?from=1"</code></pre>
+  <pre><code>{
+  "verified": true,
+  "integrity": "CHAIN_INTACT",
+  "checked": 14, "from": 1, "to": 14, "total": 14,
+  "headHash": "...",
+  "complete": true,
+  "next": null
+}</code></pre>
+  <p>Failures list the sequence and a code: <code>ENTRY_HASH_MISMATCH</code>, <code>CHAIN_LINK_BROKEN</code>, <code>ENTRY_MISSING</code>, <code>SEQUENCE_MISMATCH</code>, or <code>HEAD_HASH_MISMATCH</code>.</p>
+
+  <h2 id="export">GET /api/govern/export</h2>
+  <p>Requires an auditor or admin key. Returns untruncated ledger entries with a manifest: range, verification result, a SHA-256 of the page, and the retention policy. Parameters: <code>from</code>, <code>limit</code> (max 40), <code>format</code> (<code>json</code> or <code>csv</code>). Every export is itself recorded in the ledger as <code>AUDIT_EXPORT</code>, with the key that pulled it.</p>
+  <pre><code>curl -H "Authorization: Bearer $ARCHAI_KEY" \
+  "https://archai.systems/api/govern/export?format=csv&amp;from=1" -o ledger.csv</code></pre>
+
+  <h2 id="access">Access control</h2>
+  <p>Bind <code>ARCHAI_API_KEYS</code> in Pages settings as a JSON array of <code>{ "id", "role", "sha256" }</code>, where <code>sha256</code> is the hash of the key (keys themselves are never stored). Roles: <code>operator</code> (request), <code>auditor</code> (audit, verify, export), <code>admin</code> (all). <code>/verify</code> and <code>/export</code> always require a key. <code>/request</code> and <code>/audit</code> stay public unless <code>ARCHAI_ENFORCE_ACCESS</code> is set to <code>true</code>. The calling key's id and role are recorded on each ledger entry.</p>
 
   <h2>The Five Mechanisms</h2>
   <div class="docs-grid">
